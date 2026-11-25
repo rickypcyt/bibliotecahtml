@@ -1,7 +1,1001 @@
-export default function Home() {
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Clock, Folder, Moon, Pencil, Plus, Sun, TrashBin } from "@gravity-ui/icons";
+import {
+  AlertDialog,
+  Button,
+  Input,
+  Modal,
+  toast,
+} from "@heroui/react";
+import {
+  abrirRuta,
+  borrar,
+  crearCarpeta,
+  docxAHtml,
+  elegirCarpeta,
+  firma,
+  guardarRaiz,
+  leerRaiz,
+  listar,
+  olvidarRaiz,
+  permiso,
+  renombrar,
+  soportado,
+  type Archivo,
+  type Carpeta,
+  type Tipo,
+} from "./fs";
+import { guardarMiniatura, leerMiniatura } from "./cache";
+import { Visor } from "./Visor";
+
+type Modo = "cargando" | "sin-soporte" | "elegir" | "reconectar" | "ok";
+
+type Dialogo =
+  | { k: "carpeta" }
+  | { k: "renombrar"; h: FileSystemHandle; actual: string }
+  | { k: "borrar"; nombre: string; texto: string };
+
+const card = "rounded-2xl border border-border bg-surface";
+
+const ANCHO = 1280;
+const ALTO = 800;
+
+// El estado de la vista vive en la URL: #/carpeta/sub?f=archivo.md&v=live
+type Loc = { ruta: string; f: string | null; v: string | null };
+
+const parseHash = (): Loc => {
+  const h = window.location.hash.replace(/^#\/?/, "");
+  const [r, q = ""] = h.split("?");
+  const p = new URLSearchParams(q);
+  let ruta = "";
+  try {
+    ruta = decodeURIComponent(r);
+  } catch {}
+  return { ruta, f: p.get("f"), v: p.get("v") };
+};
+
+const buildHash = (l: Partial<Loc>) => {
+  const q = new URLSearchParams();
+  if (l.f) q.set("f", l.f);
+  if (l.v) q.set("v", l.v);
+  const qs = q.toString();
+  const ruta = (l.ruta ?? "")
+    .split("/")
+    .filter(Boolean)
+    .map(encodeURIComponent)
+    .join("/");
+  return "#/" + ruta + (qs ? "?" + qs : "");
+};
+
+type Reciente = {
+  path: string; // ruta completa dentro de la carpeta raíz
+  titulo: string;
+  tipo: Tipo;
+  ext: string;
+  ts: number;
+  raiz: string;
+};
+
+const MAX_RECIENTES = 20;
+const MOSTRAR_RECIENTES = 8;
+
+function leerRecientes(): Reciente[] {
+  try {
+    return JSON.parse(localStorage.getItem("recientes") ?? "[]");
+  } catch {
+    return [];
+  }
+}
+
+function hace(ts: number) {
+  const seg = Math.round((ts - Date.now()) / 1000);
+  const f = new Intl.RelativeTimeFormat("es", { numeric: "auto" });
+  const tramos: [number, Intl.RelativeTimeFormatUnit][] = [
+    [60, "second"],
+    [3600, "minute"],
+    [86400, "hour"],
+    [2592000, "day"],
+  ];
+  let div = 1;
+  for (const [lim, unidad] of tramos) {
+    if (Math.abs(seg) < lim) return f.format(Math.round(seg / div), unidad);
+    div = lim;
+  }
+  return f.format(Math.round(seg / 2592000), "month");
+}
+
+const msg = (e: unknown) =>
+  e instanceof Error ? e.message : "Ocurrió un error";
+
+function MenuAcciones({
+  nombre,
+  onRenombrar,
+  onBorrar,
+  className = "",
+}: {
+  nombre: string;
+  onRenombrar: () => void;
+  onBorrar: () => void;
+  className?: string;
+}) {
   return (
-    <main className="flex min-h-screen items-center justify-center">
-      <h1 className="text-4xl font-bold">Hello World</h1>
+    <div className={`flex gap-1 ${className}`}>
+      <Button
+        isIconOnly
+        size="sm"
+        variant="ghost"
+        aria-label={`Renombrar ${nombre}`}
+        onPress={onRenombrar}
+      >
+        <Pencil />
+      </Button>
+      <Button
+        isIconOnly
+        size="sm"
+        variant="ghost"
+        aria-label={`Borrar ${nombre}`}
+        onPress={onBorrar}
+      >
+        <TrashBin />
+      </Button>
+    </div>
+  );
+}
+
+function HtmlPreview({
+  a,
+  html = a.html,
+  sandbox = "allow-scripts",
+}: {
+  a: Archivo;
+  html?: string;
+  sandbox?: string;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [escala, setEscala] = useState(0.25);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setEscala(el.clientWidth / ANCHO));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  return (
+    <div
+      ref={ref}
+      className="relative aspect-[16/10] w-full overflow-hidden rounded-t-2xl border-b border-border bg-white"
+    >
+      <iframe
+        title={`Vista previa de ${a.titulo}`}
+        srcDoc={html}
+        sandbox={sandbox}
+        loading="lazy"
+        tabIndex={-1}
+        style={{
+          width: ANCHO,
+          height: ALTO,
+          transform: `scale(${escala})`,
+          transformOrigin: "top left",
+        }}
+        className="pointer-events-none absolute left-0 top-0 border-0"
+      />
+    </div>
+  );
+}
+
+const ANCHO_MINI = 640;
+
+async function miniaturaPdf(a: Archivo): Promise<Blob | null> {
+  const pdfjs = await import("pdfjs-dist");
+  pdfjs.GlobalWorkerOptions.workerSrc = new URL(
+    "pdfjs-dist/build/pdf.worker.min.mjs",
+    import.meta.url,
+  ).toString();
+  const data = new Uint8Array(await (await a.handle.getFile()).arrayBuffer());
+  const tarea = pdfjs.getDocument({ data });
+  try {
+    const pdf = await tarea.promise;
+    const page = await pdf.getPage(1);
+    const base = page.getViewport({ scale: 1 });
+    const vp = page.getViewport({ scale: ANCHO_MINI / base.width });
+    const c = document.createElement("canvas");
+    c.width = vp.width;
+    c.height = vp.height;
+    await page.render({ canvas: c, viewport: vp }).promise;
+    return await new Promise((r) => c.toBlob(r, "image/webp", 0.85));
+  } finally {
+    tarea.destroy();
+  }
+}
+
+async function miniaturaImg(a: Archivo): Promise<Blob | null> {
+  const f = await a.handle.getFile();
+  // SVG y imágenes pequeñas se usan tal cual
+  if (a.ext.toLowerCase() === ".svg" || f.size < 120 * 1024) return f;
+  const bmp = await createImageBitmap(f);
+  const esc = Math.min(1, ANCHO_MINI / bmp.width);
+  const c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * esc);
+  c.height = Math.round(bmp.height * esc);
+  c.getContext("2d")?.drawImage(bmp, 0, 0, c.width, c.height);
+  bmp.close();
+  return await new Promise((r) => c.toBlob(r, "image/webp", 0.85));
+}
+
+// Carga la miniatura desde la caché; si no existe o el archivo cambió, la genera y la guarda.
+function useMiniatura(a: Archivo, generar: (a: Archivo) => Promise<Blob | null>) {
+  const wrap = useRef<HTMLDivElement>(null);
+  const [url, setUrl] = useState<string | null>(null);
+  const [estado, setEstado] = useState<"cargando" | "ok" | "error">("cargando");
+
+  useEffect(() => {
+    const el = wrap.current;
+    if (!el) return;
+    let cancelado = false;
+    let objUrl: string | null = null;
+
+    async function cargarMini() {
+      try {
+        let blob = await leerMiniatura(a.path, a.fecha, a.size);
+        if (!blob) {
+          blob = await generar(a);
+          if (blob) await guardarMiniatura(a.path, a.fecha, a.size, blob);
+        }
+        if (cancelado) return;
+        if (!blob) return setEstado("error");
+        objUrl = URL.createObjectURL(blob);
+        setUrl(objUrl);
+        setEstado("ok");
+      } catch {
+        if (!cancelado) setEstado("error");
+      }
+    }
+
+    // solo se genera cuando la card se acerca a la pantalla
+    const io = new IntersectionObserver(
+      (e) => {
+        if (e[0].isIntersecting) {
+          io.disconnect();
+          cargarMini();
+        }
+      },
+      { rootMargin: "200px" },
+    );
+    io.observe(el);
+    return () => {
+      cancelado = true;
+      io.disconnect();
+      if (objUrl) URL.revokeObjectURL(objUrl);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [a.path, a.fecha, a.size]);
+
+  return { wrap, url, estado };
+}
+
+function PdfPreview({ a }: { a: Archivo }) {
+  const { wrap, url, estado } = useMiniatura(a, miniaturaPdf);
+  return (
+    <div
+      ref={wrap}
+      className="relative aspect-[16/10] w-full overflow-hidden rounded-t-2xl border-b border-border bg-default"
+    >
+      {url && (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          src={url}
+          alt={`Vista previa de ${a.titulo}`}
+          className="absolute left-0 top-0 w-full bg-white"
+        />
+      )}
+      {estado !== "ok" && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-muted">
+          <span className="text-2xl font-bold tracking-widest">PDF</span>
+          <span className="text-xs">
+            {estado === "cargando" ? "Cargando…" : "Sin vista previa"}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ImgPreview({ a }: { a: Archivo }) {
+  const { wrap, url } = useMiniatura(a, miniaturaImg);
+  return (
+    <div
+      ref={wrap}
+      className="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden rounded-t-2xl border-b border-border bg-default"
+    >
+      {url && (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          src={url}
+          alt={a.titulo}
+          className="max-h-full max-w-full object-contain"
+        />
+      )}
+    </div>
+  );
+}
+
+function DocxPreview({ a }: { a: Archivo }) {
+  const wrap = useRef<HTMLDivElement>(null);
+  const [html, setHtml] = useState<string | null>(null);
+  const [error, setError] = useState(false);
+
+  useEffect(() => {
+    const el = wrap.current;
+    if (!el) return;
+    let cancelado = false;
+    const io = new IntersectionObserver(
+      (e) => {
+        if (!e[0].isIntersecting) return;
+        io.disconnect();
+        a.handle
+          .getFile()
+          .then(docxAHtml)
+          .then((h) => !cancelado && setHtml(h))
+          .catch(() => !cancelado && setError(true));
+      },
+      { rootMargin: "200px" },
+    );
+    io.observe(el);
+    return () => {
+      cancelado = true;
+      io.disconnect();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [a.path, a.fecha, a.size]);
+
+  if (html !== null) return <HtmlPreview a={a} html={html} sandbox="" />;
+  return (
+    <div
+      ref={wrap}
+      className="flex aspect-[16/10] w-full flex-col items-center justify-center gap-1 rounded-t-2xl border-b border-border bg-default text-muted"
+    >
+      <span className="text-2xl font-bold tracking-widest">DOCX</span>
+      <span className="text-xs">{error ? "Sin vista previa" : "Cargando…"}</span>
+    </div>
+  );
+}
+
+function TextoPreview({ a }: { a: Archivo }) {
+  return (
+    <div className="relative aspect-[16/10] w-full overflow-hidden rounded-t-2xl border-b border-border bg-default">
+      <pre className="p-3 font-mono text-[10px] leading-snug text-muted">
+        {a.extracto || "(vacío)"}
+      </pre>
+    </div>
+  );
+}
+
+function OtroPreview({ a }: { a: Archivo }) {
+  return (
+    <div className="flex aspect-[16/10] w-full items-center justify-center rounded-t-2xl border-b border-border bg-default">
+      <span className="text-2xl font-bold tracking-widest text-muted">
+        {a.ext.slice(1).toUpperCase() || "ARCHIVO"}
+      </span>
+    </div>
+  );
+}
+
+function Preview({ a }: { a: Archivo }) {
+  switch (a.tipo) {
+    case "pdf":
+      return <PdfPreview a={a} />;
+    case "docx":
+      return <DocxPreview key={`${a.path}:${a.fecha}`} a={a} />;
+    case "img":
+      return <ImgPreview a={a} />;
+    case "texto":
+      return <TextoPreview a={a} />;
+    case "otro":
+      return <OtroPreview a={a} />;
+    default:
+      return <HtmlPreview a={a} />;
+  }
+}
+
+export default function Home() {
+  const [modo, setModo] = useState<Modo>("cargando");
+  const [raiz, setRaiz] = useState<FileSystemDirectoryHandle | null>(null);
+  const [loc, setLoc] = useState<Loc>({ ruta: "", f: null, v: null });
+  const ruta = loc.ruta;
+  const [dir, setDir] = useState<FileSystemDirectoryHandle | null>(null);
+  const [carpetas, setCarpetas] = useState<Carpeta[] | null>(null);
+  const [archivos, setArchivos] = useState<Archivo[]>([]);
+  const [oscuro, setOscuro] = useState(false);
+  const [dlg, setDlg] = useState<Dialogo | null>(null);
+  const [valor, setValor] = useState("");
+  const [recientes, setRecientes] = useState<Reciente[]>([]);
+
+  // Al iniciar: recordar la carpeta elegida anteriormente
+  useEffect(() => {
+    setOscuro(document.documentElement.classList.contains("dark"));
+    if (!soportado()) return setModo("sin-soporte");
+    (async () => {
+      const h = await leerRaiz();
+      if (!h) return setModo("elegir");
+      setRaiz(h);
+      setModo((await permiso(h, false)) ? "ok" : "reconectar");
+    })();
+  }, []);
+
+  useEffect(() => {
+    // Si se abre la app sin URL guardada, se vuelve a la última vista
+    if (!window.location.hash) {
+      try {
+        const ultima = localStorage.getItem("ultimaVista");
+        if (ultima) history.replaceState(null, "", ultima);
+      } catch {}
+    }
+    const sync = () => setLoc(parseHash());
+    sync();
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+
+  const cargar = useCallback(async () => {
+    if (!raiz || modo !== "ok") return;
+    try {
+      const d = await abrirRuta(raiz, ruta);
+      const r = await listar(d, ruta);
+      setDir(d);
+      setCarpetas(r.carpetas);
+      setArchivos(r.archivos);
+    } catch {
+      history.replaceState(null, "", buildHash({})); // la carpeta ya no existe
+      setLoc({ ruta: "", f: null, v: null });
+    }
+  }, [raiz, modo, ruta]);
+
+  useEffect(() => {
+    cargar();
+  }, [cargar]);
+
+  const abierta = useMemo(
+    () => (loc.f ? (archivos.find((a) => a.archivo === loc.f) ?? null) : null),
+    [archivos, loc.f],
+  );
+
+  // Panel de abiertos recientemente
+  useEffect(() => setRecientes(leerRecientes()), []);
+  useEffect(() => {
+    if (!abierta || !raiz) return;
+    const nuevo: Reciente = {
+      path: abierta.path,
+      titulo: abierta.titulo,
+      tipo: abierta.tipo,
+      ext: abierta.ext,
+      ts: Date.now(),
+      raiz: raiz.name,
+    };
+    setRecientes((prev) => {
+      const lista = [
+        nuevo,
+        ...prev.filter((r) => !(r.path === nuevo.path && r.raiz === nuevo.raiz)),
+      ].slice(0, MAX_RECIENTES);
+      try {
+        localStorage.setItem("recientes", JSON.stringify(lista));
+      } catch {}
+      return lista;
+    });
+  }, [abierta?.path, raiz]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  function limpiarRecientes() {
+    const resto = recientes.filter((r) => r.raiz !== raiz?.name);
+    setRecientes(resto);
+    try {
+      localStorage.setItem("recientes", JSON.stringify(resto));
+    } catch {}
+  }
+
+  function abrirReciente(r: Reciente) {
+    const partes = r.path.split("/");
+    const archivo = partes.pop() ?? "";
+    window.location.hash = buildHash({ ruta: partes.join("/"), f: archivo });
+  }
+
+  // Si el archivo de la URL ya no existe, se limpia
+  useEffect(() => {
+    if (loc.f && carpetas && !abierta) {
+      history.replaceState(null, "", buildHash({ ruta: loc.ruta }));
+      setLoc({ ruta: loc.ruta, f: null, v: null });
+    }
+  }, [loc.f, loc.ruta, carpetas, abierta]);
+
+  // Recordar la última vista (para cuando se abre la app sin URL)
+  useEffect(() => {
+    if (modo !== "ok") return;
+    try {
+      localStorage.setItem("ultimaVista", buildHash(loc));
+    } catch {}
+  }, [modo, loc]);
+
+  // Tiempo real: se vuelve a leer la carpeta cuando algo cambia en el disco
+  const firmaRef = useRef("");
+  useEffect(() => {
+    if (!raiz || modo !== "ok" || !dir) return;
+    let activo = true;
+    const revisar = async () => {
+      if (document.visibilityState !== "visible") return;
+      try {
+        const f = await firma(dir);
+        if (!activo) return;
+        if (firmaRef.current && f !== firmaRef.current) await cargar();
+        firmaRef.current = f;
+      } catch {}
+    };
+    firmaRef.current = "";
+    revisar();
+    const id = setInterval(revisar, 2000);
+    window.addEventListener("focus", revisar);
+    return () => {
+      activo = false;
+      clearInterval(id);
+      window.removeEventListener("focus", revisar);
+    };
+  }, [raiz, modo, dir, cargar]);
+
+  const ir = (r: string) => {
+    window.location.hash = buildHash({ ruta: r });
+  };
+  const abrir = (a: Archivo) => {
+    window.location.hash = buildHash({ ruta, f: a.archivo });
+  };
+  const cerrar = () => {
+    window.location.hash = buildHash({ ruta });
+  };
+  const cambiarVista = (v: string) => {
+    const n = { ...loc, v };
+    history.replaceState(null, "", buildHash(n));
+    setLoc(n);
+  };
+
+  function alternarTema() {
+    const nuevo = !oscuro;
+    const el = document.documentElement;
+    el.classList.toggle("dark", nuevo);
+    el.classList.toggle("light", !nuevo);
+    el.dataset.theme = nuevo ? "dark" : "light";
+    try {
+      localStorage.setItem("tema", nuevo ? "dark" : "light");
+    } catch {}
+    setOscuro(nuevo);
+  }
+
+  async function elegir() {
+    try {
+      const h = await elegirCarpeta();
+      await guardarRaiz(h);
+      setRaiz(h);
+      setCarpetas(null);
+      setArchivos([]);
+      history.replaceState(null, "", buildHash({}));
+      setLoc({ ruta: "", f: null, v: null });
+      setModo("ok");
+    } catch {
+      // el usuario canceló el selector
+    }
+  }
+
+  async function reconectar() {
+    if (raiz && (await permiso(raiz, true))) setModo("ok");
+  }
+
+  async function olvidar() {
+    await olvidarRaiz();
+    setRaiz(null);
+    setCarpetas(null);
+    setArchivos([]);
+    history.replaceState(null, "", buildHash({}));
+    setLoc({ ruta: "", f: null, v: null });
+    setModo("elegir");
+  }
+
+  async function ejecutar(fn: () => Promise<void>, ok: string) {
+    try {
+      await fn();
+      toast.success(ok);
+      await cargar();
+    } catch (e) {
+      toast.danger(msg(e));
+    }
+  }
+
+  function abrirDialogo(d: Dialogo) {
+    setValor(d.k === "renombrar" ? d.actual : "");
+    setDlg(d);
+  }
+
+  function enviarFormulario(e: React.FormEvent) {
+    e.preventDefault();
+    const d = dlg;
+    const nombre = valor.trim();
+    setDlg(null);
+    if (!d || !dir || !nombre) return;
+    if (d.k === "carpeta")
+      ejecutar(() => crearCarpeta(dir, nombre), "Carpeta creada");
+    else if (d.k === "renombrar" && nombre !== d.actual)
+      ejecutar(() => renombrar(dir, d.h, nombre), "Renombrado");
+  }
+
+  function confirmarBorrado() {
+    const d = dlg;
+    setDlg(null);
+    if (d?.k === "borrar" && dir)
+      ejecutar(() => borrar(dir, d.nombre), "Eliminado");
+  }
+
+  const botonTema = (
+    <Button
+      isIconOnly
+      variant="secondary"
+      onPress={alternarTema}
+      aria-label="Cambiar tema"
+    >
+      {oscuro ? <Sun /> : <Moon />}
+    </Button>
+  );
+
+  const dialogos = (
+    <>
+      <Modal.Backdrop
+        isOpen={dlg?.k === "carpeta" || dlg?.k === "renombrar"}
+        onOpenChange={(o) => !o && setDlg(null)}
+      >
+        <Modal.Container>
+          <Modal.Dialog className="sm:max-w-[400px]">
+            <Modal.CloseTrigger />
+            <form onSubmit={enviarFormulario}>
+              <Modal.Header>
+                <Modal.Heading>
+                  {dlg?.k === "renombrar" ? "Renombrar" : "Nueva carpeta"}
+                </Modal.Heading>
+              </Modal.Header>
+              <Modal.Body className="p-1">
+                <Input
+                  autoFocus
+                  fullWidth
+                  aria-label="Nombre"
+                  placeholder="Nombre"
+                  value={valor}
+                  onChange={(e) => setValor(e.target.value)}
+                />
+              </Modal.Body>
+              <Modal.Footer>
+                <Button slot="close" variant="secondary">
+                  Cancelar
+                </Button>
+                <Button type="submit" isDisabled={!valor.trim()}>
+                  {dlg?.k === "renombrar" ? "Guardar" : "Crear"}
+                </Button>
+              </Modal.Footer>
+            </form>
+          </Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
+
+      <AlertDialog.Backdrop
+        isOpen={dlg?.k === "borrar"}
+        onOpenChange={(o) => !o && setDlg(null)}
+      >
+        <AlertDialog.Container>
+          <AlertDialog.Dialog className="sm:max-w-[420px]">
+            <AlertDialog.CloseTrigger />
+            <AlertDialog.Header>
+              <AlertDialog.Icon status="danger" />
+              <AlertDialog.Heading>¿Borrar de tu disco?</AlertDialog.Heading>
+            </AlertDialog.Header>
+            <AlertDialog.Body>
+              <p>{dlg?.k === "borrar" ? dlg.texto : ""}</p>
+            </AlertDialog.Body>
+            <AlertDialog.Footer>
+              <Button slot="close" variant="tertiary">
+                Cancelar
+              </Button>
+              <Button variant="danger" onPress={confirmarBorrado}>
+                Borrar
+              </Button>
+            </AlertDialog.Footer>
+          </AlertDialog.Dialog>
+        </AlertDialog.Container>
+      </AlertDialog.Backdrop>
+    </>
+  );
+
+  /* ---------- Pantallas previas a tener carpeta ---------- */
+  if (modo !== "ok") {
+    return (
+      <main className="mx-auto flex min-h-screen max-w-xl flex-col justify-center gap-6 p-6">
+        <div className="flex justify-end">{botonTema}</div>
+        <div className={`${card} space-y-4 p-8 text-center`}>
+          <h1 className="text-3xl font-bold tracking-tight">Biblioteca</h1>
+          {modo === "cargando" && <p className="text-muted">Cargando…</p>}
+          {modo === "sin-soporte" && (
+            <p>
+              Tu navegador no permite abrir carpetas del equipo. Usa Chrome,
+              Edge u otro navegador basado en Chromium.
+            </p>
+          )}
+          {modo === "elegir" && (
+            <>
+              <p className="text-muted">
+                Elige la carpeta donde tienes tus archivos .html, .pdf y .md.
+                Se leen directamente de ahí, sin copiarlos.
+              </p>
+              <Button onPress={elegir}>
+                <Folder /> Abrir carpeta…
+              </Button>
+            </>
+          )}
+          {modo === "reconectar" && raiz && (
+            <>
+              <p className="text-muted">
+                El navegador necesita que confirmes el acceso a la carpeta{" "}
+                <strong className="text-foreground">{raiz.name}</strong>.
+              </p>
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button onPress={reconectar}>Reconectar «{raiz.name}»</Button>
+                <Button variant="secondary" onPress={elegir}>
+                  Elegir otra carpeta
+                </Button>
+              </div>
+            </>
+          )}
+        </div>
+      </main>
+    );
+  }
+
+  /* ---------- Visor / editor ---------- */
+  if (loc.f && !carpetas) {
+    return (
+      <main className="flex min-h-screen items-center justify-center text-muted">
+        Abriendo…
+      </main>
+    );
+  }
+  if (abierta) {
+    return (
+      <Visor
+        key={abierta.path}
+        a={abierta}
+        oscuro={oscuro}
+        botonTema={botonTema}
+        vistaInicial={loc.v}
+        onVista={cambiarVista}
+        onCerrar={cerrar}
+      />
+    );
+  }
+
+  /* ---------- Explorador ---------- */
+  const segmentos = ruta.split("/").filter(Boolean);
+  const vacio = carpetas && carpetas.length === 0 && archivos.length === 0;
+
+  return (
+    <>
+      {dialogos}
+
+      <header className="sticky top-0 z-30 border-b border-border bg-background/80 backdrop-blur">
+        <div className="mx-auto flex max-w-[110rem] items-center gap-3 px-6 py-3 sm:px-10">
+          <button
+            className="shrink-0 text-xl font-bold tracking-tight"
+            onClick={() => ir("")}
+          >
+            Biblioteca
+          </button>
+          <span className="h-5 w-px shrink-0 bg-border" aria-hidden />
+          <nav
+            className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto whitespace-nowrap text-sm"
+            aria-label="Ruta"
+          >
+            <button
+              className="font-semibold hover:underline"
+              onClick={() => ir("")}
+            >
+              {raiz?.name ?? "Raíz"}
+            </button>
+            {segmentos.map((s, i) => (
+              <span key={i} className="flex items-center gap-2">
+                <span className="text-muted">/</span>
+                <button
+                  className="hover:underline"
+                  onClick={() => ir(segmentos.slice(0, i + 1).join("/"))}
+                >
+                  {s}
+                </button>
+              </span>
+            ))}
+          </nav>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              onPress={() => abrirDialogo({ k: "carpeta" })}
+            >
+              <Plus /> Nueva carpeta
+            </Button>
+            <Button size="sm" variant="secondary" onPress={elegir}>
+              Cambiar carpeta
+            </Button>
+            <Button size="sm" variant="tertiary" onPress={olvidar}>
+              Olvidar
+            </Button>
+            {botonTema}
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-[110rem] space-y-6 p-6 sm:p-10">
+
+      {recientes.some((r) => r.raiz === raiz?.name) && (
+        <section aria-label="Abiertos recientemente">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="flex items-center gap-2 text-lg font-semibold">
+              <Clock className="size-5" /> Abiertos recientemente
+            </h2>
+            <Button size="sm" variant="tertiary" onPress={limpiarRecientes}>
+              Limpiar
+            </Button>
+          </div>
+          <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
+            {recientes
+              .filter((r) => r.raiz === raiz?.name)
+              .slice(0, MOSTRAR_RECIENTES)
+              .map((r) => {
+                const carpeta = r.path.split("/").slice(0, -1).join("/");
+                return (
+                  <li key={r.path}>
+                    <button
+                      onClick={() => abrirReciente(r)}
+                      className={`${card} flex w-full items-center gap-3 p-3 text-left transition hover:bg-default`}
+                      title={r.path}
+                    >
+                      <span className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-border text-[10px] font-bold tracking-wide text-muted">
+                        {(r.ext.slice(1) || r.tipo).toUpperCase().slice(0, 4)}
+                      </span>
+                      <span className="min-w-0">
+                        <span className="line-clamp-1 block text-sm font-semibold">
+                          {r.titulo}
+                        </span>
+                        <span className="line-clamp-1 block text-xs text-muted">
+                          {carpeta || "Raíz"} · {hace(r.ts)}
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+          </ul>
+        </section>
+      )}
+
+      {vacio && (
+        <div className={`${card} p-8 text-center text-muted`}>
+          Esta carpeta está vacía.
+        </div>
+      )}
+
+      {carpetas && (carpetas.length > 0 || ruta) && (
+        <section>
+          <h2 className="mb-3 text-lg font-semibold">Carpetas</h2>
+          <ul className="grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8">
+            {ruta && (
+              <li className={`${card} transition hover:bg-default`}>
+                <button
+                  onClick={() => ir(segmentos.slice(0, -1).join("/"))}
+                  className="flex w-full flex-col items-center gap-1 px-2 pb-3 pt-5 text-center"
+                  aria-label="Volver atrás"
+                  title="Volver a la carpeta anterior"
+                >
+                  <ArrowLeft className="size-14 shrink-0" />
+                  <span className="w-full text-sm font-medium">Volver atrás</span>
+                  <span className="text-xs text-muted">
+                    {segmentos.slice(0, -1).at(-1) ?? raiz?.name ?? "Raíz"}
+                  </span>
+                </button>
+              </li>
+            )}
+            {carpetas.map((c) => (
+              <li
+                key={c.path}
+                className={`${card} group relative transition hover:bg-default`}
+              >
+                <button
+                  onClick={() => ir(c.path)}
+                  className="flex w-full flex-col items-center gap-1 px-2 pb-3 pt-5 text-center"
+                  aria-label={`Abrir carpeta ${c.nombre}`}
+                  title={c.nombre}
+                >
+                  <Folder className="size-14 shrink-0" />
+                  <span className="line-clamp-2 w-full break-words text-sm font-medium">
+                    {c.nombre}
+                  </span>
+                  <span className="text-xs text-muted">
+                    {c.items} {c.items === 1 ? "elemento" : "elementos"}
+                  </span>
+                </button>
+                <MenuAcciones
+                  nombre={c.nombre}
+                  className="absolute right-1 top-1 opacity-0 transition focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
+                  onRenombrar={() =>
+                    abrirDialogo({
+                      k: "renombrar",
+                      h: c.handle,
+                      actual: c.nombre,
+                    })
+                  }
+                  onBorrar={() =>
+                    abrirDialogo({
+                      k: "borrar",
+                      nombre: c.nombre,
+                      texto: `La carpeta "${c.nombre}" y todo su contenido se eliminarán de tu disco.`,
+                    })
+                  }
+                />
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {archivos.length > 0 && (
+        <section>
+          <h2 className="mb-3 text-lg font-semibold">Archivos</h2>
+          <ul className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {archivos.map((a) => (
+              <li key={a.path} className={`${card} flex flex-col`}>
+                <button
+                  onClick={() => abrir(a)}
+                  className="block text-left"
+                  aria-label={`Abrir ${a.titulo}`}
+                >
+                  <Preview a={a} />
+                </button>
+                <div className="flex flex-1 items-start gap-2 p-4">
+                  <div className="flex min-w-0 flex-1 flex-col gap-2">
+                    <button
+                      onClick={() => abrir(a)}
+                      className="break-words text-left font-semibold hover:underline"
+                    >
+                      {a.titulo}
+                    </button>
+                    <span className="text-xs text-muted">
+                      {(a.ext.slice(1) || a.tipo).toUpperCase()} ·{" "}
+                      {new Date(a.fecha).toLocaleDateString()}
+                    </span>
+                  </div>
+                  <MenuAcciones
+                    nombre={a.titulo}
+                    onRenombrar={() =>
+                      abrirDialogo({
+                        k: "renombrar",
+                        h: a.handle,
+                        actual: a.nombre,
+                      })
+                    }
+                    onBorrar={() =>
+                      abrirDialogo({
+                        k: "borrar",
+                        nombre: a.archivo,
+                        texto: `"${a.archivo}" se eliminará de tu disco.`,
+                      })
+                    }
+                  />
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
     </main>
+    </>
   );
 }
