@@ -378,3 +378,62 @@ export async function renombrar(
 export async function borrar(padre: FileSystemDirectoryHandle, nombre: string) {
   await padre.removeEntry(nombre, { recursive: true });
 }
+
+/* ---------- Arrastrar y soltar ---------- */
+
+async function nombreLibre(dir: FileSystemDirectoryHandle, nombre: string) {
+  if (!(await existe(dir, nombre))) return nombre;
+  const ext = extDe(nombre);
+  const base = ext ? nombre.slice(0, -ext.length) : nombre;
+  for (let i = 2; ; i++) {
+    const n = `${base} (${i})${ext}`;
+    if (!(await existe(dir, n))) return n;
+  }
+}
+
+/** Copia un archivo o carpeta externo dentro de `dest` (si el nombre existe, añade " (2)"). */
+export async function importar(
+  dest: FileSystemDirectoryHandle,
+  h: FileSystemHandle,
+) {
+  const n = await nombreLibre(dest, h.name);
+  if (h.kind === "file") await copiarArchivo(h as FileSystemFileHandle, dest, n);
+  else await copiarDir(h as FileSystemDirectoryHandle, dest, n);
+}
+
+/** Importa un File suelto (alternativa cuando el navegador no da el handle). */
+export async function importarFile(dest: FileSystemDirectoryHandle, f: File) {
+  const n = await nombreLibre(dest, f.name);
+  const w = await (await dest.getFileHandle(n, { create: true })).createWritable();
+  await w.write(f);
+  await w.close();
+}
+
+/** Mueve un archivo o carpeta de la carpeta `padre` a `dest`. */
+export async function mover(
+  padre: FileSystemDirectoryHandle,
+  h: FileSystemHandle,
+  dest: FileSystemDirectoryHandle,
+) {
+  if (await padre.isSameEntry(dest)) return;
+  if (h.kind === "directory") {
+    const ruta = await (h as FileSystemDirectoryHandle).resolve(dest);
+    if (ruta) throw new Error("No puedes mover una carpeta dentro de sí misma");
+  }
+  if (await existe(dest, h.name))
+    throw new Error(`Ya existe "${h.name}" en la carpeta de destino`);
+  const mv = (
+    h as unknown as { move?: (d: FileSystemDirectoryHandle) => Promise<void> }
+  ).move;
+  if (mv) {
+    try {
+      await mv.call(h, dest);
+      return;
+    } catch {}
+  }
+  // Alternativa si el navegador no soporta mover: copiar y borrar el original
+  if (h.kind === "file")
+    await copiarArchivo(h as FileSystemFileHandle, dest, h.name);
+  else await copiarDir(h as FileSystemDirectoryHandle, dest, h.name);
+  await padre.removeEntry(h.name, { recursive: true });
+}

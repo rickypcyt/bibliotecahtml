@@ -22,7 +22,15 @@ export function Visor({
   vistaInicial,
   onVista,
   onCerrar,
+  onDividir,
+  etiquetaCerrar = "← Volver",
+  hermanos,
+  onAbrir,
 }: {
+  hermanos?: Archivo[];
+  onAbrir?: (archivo: string) => void;
+  onDividir?: () => void;
+  etiquetaCerrar?: string;
   a: Archivo;
   oscuro: boolean;
   botonTema: React.ReactNode;
@@ -62,7 +70,14 @@ export function Visor({
   const [url, setUrl] = useState<string | null>(null);
   const [docx, setDocx] = useState<string | null>(null);
   const [externo, setExterno] = useState(false);
-  const [pidoCerrar, setPidoCerrar] = useState(false);
+  const [salida, setSalida] = useState<(() => void) | null>(null);
+  const tabActiva = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    tabActiva.current?.scrollIntoView({ inline: "center", block: "nearest" });
+  }, [a.path]);
+  const tabs = [...(hermanos ?? [])].sort((x, y) =>
+    x.archivo.localeCompare(y.archivo, "es", { sensitivity: "base", numeric: true }),
+  );
   const [binario, setBinario] = useState(a.tipo === "otro"); // "otro" pide confirmación
 
   const handleRef = useRef(a.handle);
@@ -141,7 +156,8 @@ export function Visor({
     }
   }, []);
 
-  const cerrar = () => (sucio ? setPidoCerrar(true) : onCerrar());
+  const salirA = (fn: () => void) => (sucio ? setSalida(() => fn) : fn());
+  const cerrar = () => salirA(onCerrar);
 
   const srcDocVista =
     texto === null
@@ -253,7 +269,7 @@ export function Visor({
     >
       <div className={`${card} flex flex-wrap items-center gap-3 px-4 py-2`}>
         <Button variant="secondary" onPress={cerrar}>
-          ← Volver
+          {etiquetaCerrar}
         </Button>
         <span className="min-w-0 flex-1 break-words font-semibold">
           {a.titulo}
@@ -297,8 +313,42 @@ export function Visor({
             Guardar
           </Button>
         )}
+        {onDividir && (
+          <Button variant="secondary" onPress={onDividir}>
+            Dividir
+          </Button>
+        )}
         {botonTema}
       </div>
+
+      {onAbrir && tabs.length > 1 && (
+        <div
+          role="tablist"
+          aria-label="Archivos de la carpeta"
+          className={`${card} flex shrink-0 gap-1 overflow-x-auto p-1`}
+        >
+          {tabs.map((t) => {
+            const activa = t.path === a.path;
+            return (
+              <button
+                key={t.path}
+                ref={activa ? tabActiva : undefined}
+                role="tab"
+                aria-selected={activa}
+                title={t.archivo}
+                onClick={() => !activa && salirA(() => onAbrir(t.archivo))}
+                className={`max-w-[14rem] shrink-0 truncate rounded-xl px-3 py-1.5 text-sm ${
+                  activa
+                    ? "bg-foreground font-semibold text-background"
+                    : "text-muted hover:bg-default hover:text-foreground"
+                }`}
+              >
+                {t.archivo}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {externo && (
         <div className={`${card} flex items-center gap-3 px-4 py-2 text-sm`}>
@@ -315,7 +365,10 @@ export function Visor({
         <div className="absolute inset-0">{cuerpo}</div>
       </div>
 
-      <AlertDialog.Backdrop isOpen={pidoCerrar} onOpenChange={setPidoCerrar}>
+      <AlertDialog.Backdrop
+        isOpen={salida !== null}
+        onOpenChange={(o) => !o && setSalida(null)}
+      >
         <AlertDialog.Container>
           <AlertDialog.Dialog className="sm:max-w-[420px]">
             <AlertDialog.CloseTrigger />
@@ -333,9 +386,10 @@ export function Visor({
               <Button
                 variant="secondary"
                 onPress={async () => {
+                  const fn = salida;
                   await guardar();
-                  setPidoCerrar(false);
-                  onCerrar();
+                  setSalida(null);
+                  fn?.();
                 }}
               >
                 Guardar y salir
@@ -343,8 +397,9 @@ export function Visor({
               <Button
                 variant="danger"
                 onPress={() => {
-                  setPidoCerrar(false);
-                  onCerrar();
+                  const fn = salida;
+                  setSalida(null);
+                  fn?.();
                 }}
               >
                 Descartar

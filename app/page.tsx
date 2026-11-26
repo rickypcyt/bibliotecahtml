@@ -17,8 +17,11 @@ import {
   elegirCarpeta,
   firma,
   guardarRaiz,
+  importar,
+  importarFile,
   leerRaiz,
   listar,
+  mover,
   olvidarRaiz,
   permiso,
   renombrar,
@@ -43,7 +46,8 @@ const ANCHO = 1280;
 const ALTO = 800;
 
 // El estado de la vista vive en la URL: #/carpeta/sub?f=archivo.md&v=live
-type Loc = { ruta: string; f: string | null; v: string | null };
+// s = segundo panel: null = sin dividir, "" = eligiendo archivo, otro = archivo abierto
+type Loc = { ruta: string; f: string | null; v: string | null; s?: string | null };
 
 const parseHash = (): Loc => {
   const h = window.location.hash.replace(/^#\/?/, "");
@@ -53,13 +57,14 @@ const parseHash = (): Loc => {
   try {
     ruta = decodeURIComponent(r);
   } catch {}
-  return { ruta, f: p.get("f"), v: p.get("v") };
+  return { ruta, f: p.get("f"), v: p.get("v"), s: p.get("s") };
 };
 
 const buildHash = (l: Partial<Loc>) => {
   const q = new URLSearchParams();
   if (l.f) q.set("f", l.f);
   if (l.v) q.set("v", l.v);
+  if (l.s != null) q.set("s", l.s);
   const qs = q.toString();
   const ruta = (l.ruta ?? "")
     .split("/")
@@ -105,6 +110,10 @@ function hace(ts: number) {
   }
   return f.format(Math.round(seg / 2592000), "month");
 }
+
+type ItemFS = DataTransferItem & {
+  getAsFileSystemHandle?: () => Promise<FileSystemHandle | null>;
+};
 
 const msg = (e: unknown) =>
   e instanceof Error ? e.message : "Ocurrió un error";
@@ -413,6 +422,10 @@ export default function Home() {
   const [dlg, setDlg] = useState<Dialogo | null>(null);
   const [valor, setValor] = useState("");
   const [recientes, setRecientes] = useState<Reciente[]>([]);
+  // arrastrar y soltar
+  const arrastre = useRef<FileSystemHandle | null>(null);
+  const [sobre, setSobre] = useState<string | null>(null);
+  const [externo, setExterno] = useState(false);
 
   // Al iniciar: recordar la carpeta elegida anteriormente
   useEffect(() => {
@@ -487,6 +500,96 @@ export default function Home() {
     });
   }, [abierta?.path, raiz]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const hayArrastre = (e: React.DragEvent) =>
+    arrastre.current !== null ||
+    Array.from(e.dataTransfer.types).includes("Files");
+
+  async function soltar(
+    e: React.DragEvent,
+    getDest: () => Promise<FileSystemDirectoryHandle>,
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    setSobre(null);
+    setExterno(false);
+    const interno = arrastre.current;
+    arrastre.current = null;
+    // los datos del arrastre solo son válidos de forma síncrona: se piden antes de esperar nada
+    const files = Array.from(e.dataTransfer.files);
+    const handles = interno
+      ? []
+      : Array.from(e.dataTransfer.items)
+          .filter((i) => i.kind === "file")
+          .map(
+            (i) =>
+              (i as ItemFS).getAsFileSystemHandle?.() ?? Promise.resolve(null),
+          );
+    try {
+      const destino = await getDest();
+      if (interno) {
+        if (!dir) return;
+        await mover(dir, interno, destino);
+        toast.success("Movido");
+      } else {
+        const resueltos = await Promise.all(handles);
+        let n = 0;
+        if (resueltos.length && resueltos.every(Boolean)) {
+          for (const h of resueltos) {
+            await importar(destino, h as FileSystemHandle);
+            n++;
+          }
+        } else {
+          for (const f of files) {
+            await importarFile(destino, f);
+            n++;
+          }
+        }
+        if (n) toast.success(n === 1 ? "Añadido" : `${n} elementos añadidos`);
+      }
+      await cargar();
+    } catch (err) {
+      toast.danger(msg(err));
+    }
+  }
+
+  // Zona de soltado: id para resaltarla y cómo obtener la carpeta de destino
+  const destinoProps = (
+    id: string,
+    getDest: () => Promise<FileSystemDirectoryHandle>,
+  ) => ({
+    onDragOver: (e: React.DragEvent) => {
+      if (!hayArrastre(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = arrastre.current ? "move" : "copy";
+      setSobre(id);
+    },
+    onDragLeave: (e: React.DragEvent) => {
+      if (!e.currentTarget.contains(e.relatedTarget as Node))
+        setSobre((s) => (s === id ? null : s));
+    },
+    onDrop: (e: React.DragEvent) => soltar(e, getDest),
+  });
+
+  // Elemento que se puede arrastrar para moverlo a otra carpeta
+  const origenProps = (h: FileSystemHandle) => ({
+    draggable: true,
+    onDragStart: (e: React.DragEvent) => {
+      arrastre.current = h;
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("application/x-biblioteca", h.name);
+    },
+    onDragEnd: () => {
+      arrastre.current = null;
+      setSobre(null);
+    },
+  });
+
+  const resaltado = (id: string) =>
+    sobre === id ? " ring-2 ring-foreground bg-default" : "";
+  const aCarpeta = (path: string) => () =>
+    raiz ? abrirRuta(raiz, path) : Promise.reject(new Error("Sin carpeta"));
+
   function limpiarRecientes() {
     const resto = recientes.filter((r) => r.raiz !== raiz?.name);
     setRecientes(resto);
@@ -551,6 +654,13 @@ export default function Home() {
   const cerrar = () => {
     window.location.hash = buildHash({ ruta });
   };
+  const setSegundo = (s: string | null) => {
+    window.location.hash = buildHash({ ...loc, s });
+  };
+  const abierta2 = useMemo(
+    () => (loc.s ? (archivos.find((a) => a.archivo === loc.s) ?? null) : null),
+    [archivos, loc.s],
+  );
   const cambiarVista = (v: string) => {
     const n = { ...loc, v };
     history.replaceState(null, "", buildHash(n));
@@ -762,7 +872,7 @@ export default function Home() {
     );
   }
   if (abierta) {
-    return (
+    const panel1 = (
       <Visor
         key={abierta.path}
         a={abierta}
@@ -771,7 +881,60 @@ export default function Home() {
         vistaInicial={loc.v}
         onVista={cambiarVista}
         onCerrar={cerrar}
+        hermanos={archivos}
+        onAbrir={(f) => {
+          window.location.hash = buildHash({ ...loc, f, v: null });
+        }}
+        onDividir={loc.s == null ? () => setSegundo("") : undefined}
       />
+    );
+    if (loc.s == null) return panel1;
+    return (
+      <div className="grid h-screen grid-cols-1 lg:grid-cols-2">
+        <div className="min-w-0 border-r border-border">{panel1}</div>
+        <div className="min-w-0">
+          {abierta2 ? (
+            <Visor
+              key={abierta2.path}
+              a={abierta2}
+              oscuro={oscuro}
+              botonTema={botonTema}
+              onCerrar={() => setSegundo(null)}
+              etiquetaCerrar="✕ Cerrar panel"
+            />
+          ) : (
+            <div className="flex h-screen flex-col gap-3 p-3">
+              <div className={`${card} flex items-center gap-3 px-4 py-2`}>
+                <span className="flex-1 font-semibold">
+                  Elige un archivo para el segundo panel
+                </span>
+                <Button variant="secondary" onPress={() => setSegundo(null)}>
+                  ✕ Cerrar panel
+                </Button>
+              </div>
+              <ul className={`${card} min-h-0 flex-1 overflow-auto p-2`}>
+                {archivos
+                  .filter((f) => f.archivo !== abierta.archivo)
+                  .map((f) => (
+                    <li key={f.path}>
+                      <button
+                        onClick={() => setSegundo(f.archivo)}
+                        className="flex w-full items-center gap-3 rounded-xl p-2 text-left hover:bg-default"
+                      >
+                        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border text-[10px] font-bold text-muted">
+                          {(f.ext.slice(1) || f.tipo).toUpperCase().slice(0, 4)}
+                        </span>
+                        <span className="min-w-0 break-words text-sm font-medium">
+                          {f.titulo}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      </div>
     );
   }
 
@@ -780,8 +943,26 @@ export default function Home() {
   const vacio = carpetas && carpetas.length === 0 && archivos.length === 0;
 
   return (
-    <>
+    <div
+      className="min-h-screen"
+      onDragOver={(e) => {
+        if (arrastre.current || !hayArrastre(e)) return;
+        e.preventDefault();
+        setExterno(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node))
+          setExterno(false);
+      }}
+      onDrop={(e) => dir && soltar(e, async () => dir)}
+    >
       {dialogos}
+
+      {externo && (
+        <div className="pointer-events-none fixed inset-3 z-50 flex items-center justify-center rounded-3xl border-4 border-dashed border-foreground bg-background/80 text-xl font-semibold backdrop-blur-sm">
+          Suelta para añadir a «{segmentos.at(-1) ?? raiz?.name ?? "la carpeta"}»
+        </div>
+      )}
 
       <header className="sticky top-0 z-30 border-b border-border bg-background/80 backdrop-blur">
         <div className="mx-auto flex max-w-[110rem] items-center gap-3 px-6 py-3 sm:px-10">
@@ -797,8 +978,9 @@ export default function Home() {
             aria-label="Ruta"
           >
             <button
-              className="font-semibold hover:underline"
+              className={`rounded-lg px-1 font-semibold hover:underline${resaltado("crumb:")}`}
               onClick={() => ir("")}
+              {...destinoProps("crumb:", aCarpeta(""))}
             >
               {raiz?.name ?? "Raíz"}
             </button>
@@ -806,8 +988,12 @@ export default function Home() {
               <span key={i} className="flex items-center gap-2">
                 <span className="text-muted">/</span>
                 <button
-                  className="hover:underline"
+                  className={`rounded-lg px-1 hover:underline${resaltado("crumb:" + i)}`}
                   onClick={() => ir(segmentos.slice(0, i + 1).join("/"))}
+                  {...destinoProps(
+                    "crumb:" + i,
+                    aCarpeta(segmentos.slice(0, i + 1).join("/")),
+                  )}
                 >
                   {s}
                 </button>
@@ -888,7 +1074,13 @@ export default function Home() {
           <h2 className="mb-3 text-lg font-semibold">Carpetas</h2>
           <ul className="grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8">
             {ruta && (
-              <li className={`${card} transition hover:bg-default`}>
+              <li
+                className={`${card} transition hover:bg-default${resaltado("..")}`}
+                {...destinoProps(
+                  "..",
+                  aCarpeta(segmentos.slice(0, -1).join("/")),
+                )}
+              >
                 <button
                   onClick={() => ir(segmentos.slice(0, -1).join("/"))}
                   className="flex w-full flex-col items-center gap-1 px-2 pb-3 pt-5 text-center"
@@ -906,7 +1098,9 @@ export default function Home() {
             {carpetas.map((c) => (
               <li
                 key={c.path}
-                className={`${card} group relative transition hover:bg-default`}
+                className={`${card} group relative transition hover:bg-default${resaltado(c.path)}`}
+                {...origenProps(c.handle)}
+                {...destinoProps(c.path, async () => c.handle)}
               >
                 <button
                   onClick={() => ir(c.path)}
@@ -951,7 +1145,11 @@ export default function Home() {
           <h2 className="mb-3 text-lg font-semibold">Archivos</h2>
           <ul className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             {archivos.map((a) => (
-              <li key={a.path} className={`${card} flex flex-col`}>
+              <li
+                key={a.path}
+                className={`${card} flex flex-col`}
+                {...origenProps(a.handle)}
+              >
                 <button
                   onClick={() => abrir(a)}
                   className="block text-left"
@@ -996,6 +1194,6 @@ export default function Home() {
         </section>
       )}
     </main>
-    </>
+    </div>
   );
 }
