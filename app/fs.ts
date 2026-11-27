@@ -450,7 +450,12 @@ export async function listar(
       numeric: true,
     }),
   );
-  archivos.sort((a, b) => b.fecha - a.fecha);
+  archivos.sort((a, b) =>
+    a.archivo.localeCompare(b.archivo, "es", {
+      sensitivity: "base",
+      numeric: true,
+    }),
+  );
   return { carpetas, archivos };
 }
 
