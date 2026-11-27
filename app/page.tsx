@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Clock, Folder, Moon, Pencil, Plus, Sun, TrashBin } from "@gravity-ui/icons";
+import { ArrowLeft, Clock, Folder, FolderFill, Moon, Pencil, Plus, Sun, TrashBin } from "@gravity-ui/icons";
 import {
   AlertDialog,
   Button,
@@ -40,7 +40,7 @@ type Dialogo =
   | { k: "renombrar"; h: FileSystemHandle; actual: string }
   | { k: "borrar"; nombre: string; texto: string };
 
-const card = "rounded-2xl border border-border bg-surface";
+const card = "isolate overflow-hidden rounded-2xl border border-border bg-surface";
 
 const ANCHO = 1280;
 const ALTO = 800;
@@ -155,7 +155,7 @@ function MenuAcciones({
 
 function HtmlPreview({
   a,
-  html = a.html,
+  html = a.htmlVista ?? a.html,
   sandbox = "allow-scripts",
 }: {
   a: Archivo;
@@ -176,7 +176,7 @@ function HtmlPreview({
   return (
     <div
       ref={ref}
-      className="relative aspect-[16/10] w-full overflow-hidden rounded-t-2xl border-b border-border bg-white"
+      className="relative aspect-[16/10] w-full overflow-hidden border-b border-border bg-white"
     >
       <iframe
         title={`Vista previa de ${a.titulo}`}
@@ -236,16 +236,30 @@ async function miniaturaImg(a: Archivo): Promise<Blob | null> {
 }
 
 // Carga la miniatura desde la caché; si no existe o el archivo cambió, la genera y la guarda.
+// Caché en memoria: al volver a una vista las miniaturas aparecen al instante
+const urlsMini = new Map<string, string>();
+const claveMini = (a: Archivo) => `${a.path}|${a.fecha}|${a.size}`;
+
 function useMiniatura(a: Archivo, generar: (a: Archivo) => Promise<Blob | null>) {
   const wrap = useRef<HTMLDivElement>(null);
-  const [url, setUrl] = useState<string | null>(null);
-  const [estado, setEstado] = useState<"cargando" | "ok" | "error">("cargando");
+  const [url, setUrl] = useState<string | null>(
+    () => urlsMini.get(claveMini(a)) ?? null,
+  );
+  const [estado, setEstado] = useState<"cargando" | "ok" | "error">(() =>
+    urlsMini.has(claveMini(a)) ? "ok" : "cargando",
+  );
 
   useEffect(() => {
     const el = wrap.current;
+    const clave = claveMini(a);
+    const enMemoria = urlsMini.get(clave);
+    if (enMemoria) {
+      setUrl(enMemoria);
+      setEstado("ok");
+      return;
+    }
     if (!el) return;
     let cancelado = false;
-    let objUrl: string | null = null;
 
     async function cargarMini() {
       try {
@@ -256,7 +270,8 @@ function useMiniatura(a: Archivo, generar: (a: Archivo) => Promise<Blob | null>)
         }
         if (cancelado) return;
         if (!blob) return setEstado("error");
-        objUrl = URL.createObjectURL(blob);
+        const objUrl = URL.createObjectURL(blob);
+        urlsMini.set(clave, objUrl);
         setUrl(objUrl);
         setEstado("ok");
       } catch {
@@ -278,7 +293,6 @@ function useMiniatura(a: Archivo, generar: (a: Archivo) => Promise<Blob | null>)
     return () => {
       cancelado = true;
       io.disconnect();
-      if (objUrl) URL.revokeObjectURL(objUrl);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [a.path, a.fecha, a.size]);
@@ -291,7 +305,7 @@ function PdfPreview({ a }: { a: Archivo }) {
   return (
     <div
       ref={wrap}
-      className="relative aspect-[16/10] w-full overflow-hidden rounded-t-2xl border-b border-border bg-default"
+      className="relative aspect-[16/10] w-full overflow-hidden border-b border-border bg-default"
     >
       {url && (
         // eslint-disable-next-line @next/next/no-img-element
@@ -318,7 +332,7 @@ function ImgPreview({ a }: { a: Archivo }) {
   return (
     <div
       ref={wrap}
-      className="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden rounded-t-2xl border-b border-border bg-default"
+      className="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden border-b border-border bg-default"
     >
       {url && (
         // eslint-disable-next-line @next/next/no-img-element
@@ -332,9 +346,14 @@ function ImgPreview({ a }: { a: Archivo }) {
   );
 }
 
+const htmlDocx = new Map<string, string>();
+
 function DocxPreview({ a }: { a: Archivo }) {
   const wrap = useRef<HTMLDivElement>(null);
-  const [html, setHtml] = useState<string | null>(null);
+  const clave = claveMini(a);
+  const [html, setHtml] = useState<string | null>(
+    () => htmlDocx.get(clave) ?? null,
+  );
   const [error, setError] = useState(false);
 
   useEffect(() => {
@@ -348,7 +367,10 @@ function DocxPreview({ a }: { a: Archivo }) {
         a.handle
           .getFile()
           .then(docxAHtml)
-          .then((h) => !cancelado && setHtml(h))
+          .then((h) => {
+            htmlDocx.set(clave, h);
+            if (!cancelado) setHtml(h);
+          })
           .catch(() => !cancelado && setError(true));
       },
       { rootMargin: "200px" },
@@ -365,7 +387,7 @@ function DocxPreview({ a }: { a: Archivo }) {
   return (
     <div
       ref={wrap}
-      className="flex aspect-[16/10] w-full flex-col items-center justify-center gap-1 rounded-t-2xl border-b border-border bg-default text-muted"
+      className="flex aspect-[16/10] w-full flex-col items-center justify-center gap-1 border-b border-border bg-default text-muted"
     >
       <span className="text-2xl font-bold tracking-widest">DOCX</span>
       <span className="text-xs">{error ? "Sin vista previa" : "Cargando…"}</span>
@@ -375,7 +397,7 @@ function DocxPreview({ a }: { a: Archivo }) {
 
 function TextoPreview({ a }: { a: Archivo }) {
   return (
-    <div className="relative aspect-[16/10] w-full overflow-hidden rounded-t-2xl border-b border-border bg-default">
+    <div className="relative aspect-[16/10] w-full overflow-hidden border-b border-border bg-default">
       <pre className="p-3 font-mono text-[10px] leading-snug text-muted">
         {a.extracto || "(vacío)"}
       </pre>
@@ -385,10 +407,73 @@ function TextoPreview({ a }: { a: Archivo }) {
 
 function OtroPreview({ a }: { a: Archivo }) {
   return (
-    <div className="flex aspect-[16/10] w-full items-center justify-center rounded-t-2xl border-b border-border bg-default">
+    <div className="flex aspect-[16/10] w-full items-center justify-center border-b border-border bg-default">
       <span className="text-2xl font-bold tracking-widest text-muted">
         {a.ext.slice(1).toUpperCase() || "ARCHIVO"}
       </span>
+    </div>
+  );
+}
+
+const archivosReciente = new Map<string, Archivo>();
+
+// Vista previa de un reciente: se busca el archivo en su carpeta y se reutiliza Preview
+function RecientePreview({
+  r,
+  raiz,
+}: {
+  r: Reciente;
+  raiz: FileSystemDirectoryHandle;
+}) {
+  const wrap = useRef<HTMLDivElement>(null);
+  const [a, setA] = useState<Archivo | null>(
+    () => archivosReciente.get(`${r.raiz}|${r.path}`) ?? null,
+  );
+  const [error, setError] = useState(false);
+
+  useEffect(() => {
+    const el = wrap.current;
+    if (!el) return;
+    let cancelado = false;
+    const io = new IntersectionObserver(
+      (e) => {
+        if (!e[0].isIntersecting) return;
+        io.disconnect();
+        (async () => {
+          try {
+            const carpeta = r.path.split("/").slice(0, -1).join("/");
+            const d = await abrirRuta(raiz, carpeta);
+            const res = await listar(d, carpeta, raiz);
+            const f = res.archivos.find((x) => x.path === r.path);
+            if (cancelado) return;
+            if (f) {
+              archivosReciente.set(`${r.raiz}|${r.path}`, f);
+              setA(f);
+            } else setError(true);
+          } catch {
+            if (!cancelado) setError(true);
+          }
+        })();
+      },
+      { rootMargin: "200px" },
+    );
+    io.observe(el);
+    return () => {
+      cancelado = true;
+      io.disconnect();
+    };
+  }, [r.path, raiz]);
+
+  if (a) return <Preview a={a} />;
+  return (
+    <div
+      ref={wrap}
+      className="flex aspect-[16/10] w-full flex-col items-center justify-center gap-1 border-b border-border bg-default text-muted"
+    >
+      <span className="text-2xl font-bold tracking-widest">
+        {(r.ext.slice(1) || r.tipo).toUpperCase().slice(0, 5)}
+      </span>
+      <span className="text-xs">{error ? "No disponible" : "Cargando…"}</span>
     </div>
   );
 }
@@ -457,7 +542,7 @@ export default function Home() {
     if (!raiz || modo !== "ok") return;
     try {
       const d = await abrirRuta(raiz, ruta);
-      const r = await listar(d, ruta);
+      const r = await listar(d, ruta, raiz);
       setDir(d);
       setCarpetas(r.carpetas);
       setArchivos(r.archivos);
@@ -1031,7 +1116,7 @@ export default function Home() {
               Limpiar
             </Button>
           </div>
-          <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
+          <ul className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
             {recientes
               .filter((r) => r.raiz === raiz?.name)
               .slice(0, MOSTRAR_RECIENTES)
@@ -1041,13 +1126,11 @@ export default function Home() {
                   <li key={r.path}>
                     <button
                       onClick={() => abrirReciente(r)}
-                      className={`${card} flex w-full items-center gap-3 p-3 text-left transition hover:bg-default`}
+                      className={`${card} flex w-full flex-col overflow-hidden text-left transition hover:bg-default`}
                       title={r.path}
                     >
-                      <span className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-border text-[10px] font-bold tracking-wide text-muted">
-                        {(r.ext.slice(1) || r.tipo).toUpperCase().slice(0, 4)}
-                      </span>
-                      <span className="min-w-0">
+                      {raiz && <RecientePreview r={r} raiz={raiz} />}
+                      <span className="block min-w-0 p-2.5">
                         <span className="line-clamp-1 block text-sm font-semibold">
                           {r.titulo}
                         </span>
@@ -1072,7 +1155,7 @@ export default function Home() {
       {carpetas && (carpetas.length > 0 || ruta) && (
         <section>
           <h2 className="mb-3 text-lg font-semibold">Carpetas</h2>
-          <ul className="grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8">
+          <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
             {ruta && (
               <li
                 className={`${card} transition hover:bg-default${resaltado("..")}`}
@@ -1083,13 +1166,13 @@ export default function Home() {
               >
                 <button
                   onClick={() => ir(segmentos.slice(0, -1).join("/"))}
-                  className="flex w-full flex-col items-center gap-1 px-2 pb-3 pt-5 text-center"
+                  className="flex w-full items-center gap-3 px-3 py-2.5 text-left"
                   aria-label="Volver atrás"
                   title="Volver a la carpeta anterior"
                 >
-                  <ArrowLeft className="size-14 shrink-0" />
-                  <span className="w-full text-sm font-medium">Volver atrás</span>
-                  <span className="text-xs text-muted">
+                  <ArrowLeft className="size-5 shrink-0 text-muted" />
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium">
+                    Volver a{" "}
                     {segmentos.slice(0, -1).at(-1) ?? raiz?.name ?? "Raíz"}
                   </span>
                 </button>
@@ -1104,21 +1187,21 @@ export default function Home() {
               >
                 <button
                   onClick={() => ir(c.path)}
-                  className="flex w-full flex-col items-center gap-1 px-2 pb-3 pt-5 text-center"
+                  className="flex w-full items-center gap-3 px-3 py-2.5 text-left"
                   aria-label={`Abrir carpeta ${c.nombre}`}
                   title={c.nombre}
                 >
-                  <Folder className="size-14 shrink-0" />
-                  <span className="line-clamp-2 w-full break-words text-sm font-medium">
+                  <FolderFill className="size-5 shrink-0 text-muted" />
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium">
                     {c.nombre}
                   </span>
-                  <span className="text-xs text-muted">
-                    {c.items} {c.items === 1 ? "elemento" : "elementos"}
+                  <span className="shrink-0 text-xs text-muted group-focus-within:hidden group-hover:hidden">
+                    {c.items}
                   </span>
                 </button>
                 <MenuAcciones
                   nombre={c.nombre}
-                  className="absolute right-1 top-1 opacity-0 transition focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
+                  className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 transition focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
                   onRenombrar={() =>
                     abrirDialogo({
                       k: "renombrar",

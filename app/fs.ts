@@ -12,7 +12,9 @@ export type Archivo = {
   fecha: number;
   size: number;
   handle: FileSystemFileHandle;
-  html?: string; // contenido listo para mostrar (solo html y md)
+  html?: string; // contenido original (html) o renderizado (md)
+  htmlVista?: string; // html con css, imágenes y scripts locales incrustados (solo para mostrar)
+  raiz?: FileSystemDirectoryHandle;
   extracto?: string; // primeras líneas (solo texto)
 };
 
@@ -226,7 +228,169 @@ export async function firma(dir: FileSystemDirectoryHandle): Promise<string> {
   return partes.sort().join("|");
 }
 
-export async function listar(dir: FileSystemDirectoryHandle, base: string) {
+/* ---------- Recursos locales (css, imágenes, scripts) ---------- */
+
+const MIME: Record<string, string> = {
+  css: "text/css", js: "text/javascript", mjs: "text/javascript",
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
+  webp: "image/webp", avif: "image/avif", bmp: "image/bmp", ico: "image/x-icon",
+  svg: "image/svg+xml", woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf",
+  otf: "font/otf",
+};
+const MAX_RECURSO = 5 * 1024 * 1024;
+
+const esLocal = (u: string) =>
+  !!u && !/^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(u.trim());
+
+// Resuelve una ruta relativa al archivo `desde` (ruta dentro de la raíz) y devuelve su File
+async function leerRelativo(
+  raiz: FileSystemDirectoryHandle,
+  desde: string,
+  rel: string,
+  deps?: Map<string, number>,
+): Promise<{ file: File; path: string } | null> {
+  try {
+    let limpio = rel.trim().split(/[?#]/)[0];
+    try {
+      limpio = decodeURI(limpio);
+    } catch {}
+    const partes = limpio.startsWith("/") ? [] : desde.split("/").slice(0, -1);
+    for (const s of limpio.split("/")) {
+      if (!s || s === ".") continue;
+      if (s === "..") partes.pop();
+      else partes.push(s);
+    }
+    const nombre = partes.pop();
+    if (!nombre) return null;
+    let d = raiz;
+    for (const s of partes) d = await d.getDirectoryHandle(s);
+    const file = await (await d.getFileHandle(nombre)).getFile();
+    if (file.size > MAX_RECURSO) return null;
+    const ruta = [...partes, nombre].join("/");
+    deps?.set(ruta, file.lastModified);
+    return { file, path: ruta };
+  } catch {
+    return null;
+  }
+}
+
+function aDataUri(file: File): Promise<string> {
+  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+  const tipo = file.type || MIME[ext] || "application/octet-stream";
+  return new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res((r.result as string).replace(/^data:[^;,]*/, `data:${tipo}`));
+    r.onerror = () => rej(r.error);
+    r.readAsDataURL(file);
+  });
+}
+
+async function reemplazar(
+  texto: string,
+  re: RegExp,
+  fn: (m: RegExpExecArray) => Promise<string>,
+): Promise<string> {
+  const ms = Array.from(texto.matchAll(re)) as RegExpExecArray[];
+  const out = await Promise.all(ms.map(fn));
+  let i = 0;
+  return texto.replace(re, () => out[i++]);
+}
+
+const atributo = (tag: string, nombre: string) => {
+  const m = tag.match(
+    new RegExp(`\b${nombre}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`, "i"),
+  );
+  return m ? (m[1] ?? m[2] ?? m[3]) : null;
+};
+
+async function incrustarCss(
+  css: string,
+  raiz: FileSystemDirectoryHandle,
+  path: string,
+  deps?: Map<string, number>,
+): Promise<string> {
+  return reemplazar(
+    css,
+    /url\(\s*(['"]?)([^)'"]+)\1\s*\)/g,
+    async (m) => {
+      if (!esLocal(m[2])) return m[0];
+      const r = await leerRelativo(raiz, path, m[2], deps);
+      return r ? `url("${await aDataUri(r.file)}")` : m[0];
+    },
+  );
+}
+
+/** Incrusta en el html los css, imágenes y scripts locales para que se vea igual que en el navegador. */
+export async function resolverRecursos(
+  html: string,
+  raiz: FileSystemDirectoryHandle,
+  path: string,
+  deps?: Map<string, number>,
+): Promise<string> {
+  if (!/<(link|img|script)\b|url\(/i.test(html)) return html;
+  let out = await reemplazar(html, /<link\b[^>]*>/gi, async (m) => {
+    const tag = m[0];
+    const href = atributo(tag, "href");
+    if (!/stylesheet/i.test(atributo(tag, "rel") ?? "") || !href || !esLocal(href))
+      return tag;
+    const r = await leerRelativo(raiz, path, href, deps);
+    if (!r) return tag;
+    const css = await incrustarCss(await r.file.text(), raiz, r.path, deps);
+    return `<style data-href="${href}">${css.replace(/<\/style/gi, "<\/style")}</style>`;
+  });
+  out = await reemplazar(out, /<style\b[^>]*>[\s\S]*?<\/style>/gi, (m) =>
+    incrustarCss(m[0], raiz, path, deps),
+  );
+  out = await reemplazar(
+    out,
+    /(<img\b[^>]*?\bsrc\s*=\s*)(["'])([^"']+)\2/gi,
+    async (m) => {
+      if (!esLocal(m[3])) return m[0];
+      const r = await leerRelativo(raiz, path, m[3], deps);
+      return r ? `${m[1]}${m[2]}${await aDataUri(r.file)}${m[2]}` : m[0];
+    },
+  );
+  out = await reemplazar(
+    out,
+    /<script\b([^>]*)>\s*<\/script>/gi,
+    async (m) => {
+      const src = atributo(m[0], "src");
+      if (!src || !esLocal(src)) return m[0];
+      const r = await leerRelativo(raiz, path, src, deps);
+      if (!r) return m[0];
+      const attrs = m[1].replace(/\s*\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i, "");
+      const code = (await r.file.text()).replace(/<\/script/gi, "<\/script");
+      return `<script${attrs}>${code}</script>`;
+    },
+  );
+  return out;
+}
+
+/** true si algún recurso leído antes cambió en disco o desapareció. */
+export async function depsCambiaron(
+  raiz: FileSystemDirectoryHandle,
+  deps: Map<string, number>,
+): Promise<boolean> {
+  for (const [ruta, mtime] of deps) {
+    try {
+      const partes = ruta.split("/");
+      const nombre = partes.pop() as string;
+      let d = raiz;
+      for (const s of partes) d = await d.getDirectoryHandle(s);
+      const f = await (await d.getFileHandle(nombre)).getFile();
+      if (f.lastModified !== mtime) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function listar(
+  dir: FileSystemDirectoryHandle,
+  base: string,
+  raiz?: FileSystemDirectoryHandle,
+) {
   const carpetas: Carpeta[] = [];
   const archivos: Archivo[] = [];
   for await (const h of hijos(dir)) {
@@ -247,6 +411,7 @@ export async function listar(dir: FileSystemDirectoryHandle, base: string) {
       const nombre = ext ? h.name.slice(0, -ext.length) : h.name;
       let titulo = h.name;
       let html: string | undefined;
+      let htmlVista: string | undefined;
       let extracto: string | undefined;
       if (tipo === "md") {
         const t = await file.text();
@@ -256,6 +421,7 @@ export async function listar(dir: FileSystemDirectoryHandle, base: string) {
         const t = await file.text();
         titulo = tituloDe(t) ?? nombre;
         html = t;
+        if (raiz) htmlVista = await resolverRecursos(t, raiz, path).catch(() => t);
       } else if (tipo === "pdf" || tipo === "docx") {
         titulo = nombre;
       } else if (tipo === "texto") {
@@ -272,6 +438,8 @@ export async function listar(dir: FileSystemDirectoryHandle, base: string) {
         size: file.size,
         handle,
         html,
+        htmlVista,
+        raiz,
         extracto,
       });
     }

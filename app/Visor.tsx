@@ -3,7 +3,14 @@
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertDialog, Button, toast } from "@heroui/react";
-import { docxAHtml, guardarTexto, mdAHtml, type Archivo } from "./fs";
+import {
+  docxAHtml,
+  guardarTexto,
+  depsCambiaron,
+  mdAHtml,
+  resolverRecursos,
+  type Archivo,
+} from "./fs";
 
 const Editor = dynamic(() => import("./Editor"), {
   ssr: false,
@@ -159,12 +166,48 @@ export function Visor({
   const salirA = (fn: () => void) => (sucio ? setSalida(() => fn) : fn());
   const cerrar = () => salirA(onCerrar);
 
-  const srcDocVista =
+  const crudo =
     texto === null
-      ? (a.html ?? "") // mientras se lee el archivo, se usa lo que ya teníamos
+      ? (a.htmlVista ?? a.html ?? "") // mientras se lee el archivo, se usa lo que ya teníamos
       : a.tipo === "md"
         ? mdAHtml(texto)
         : texto;
+  // css, imágenes y scripts locales se incrustan para que el html se vea completo
+  const [resuelto, setResuelto] = useState<{ de: string; html: string } | null>(
+    null,
+  );
+  const depsRef = useRef<Map<string, number>>(new Map());
+  const [recarga, setRecarga] = useState(0);
+  useEffect(() => {
+    const raiz = a.raiz;
+    if (!raiz || (a.tipo !== "html" && a.tipo !== "md")) return;
+    let cancelado = false;
+    const id = setTimeout(() => {
+      const deps = new Map<string, number>();
+      resolverRecursos(crudo, raiz, a.path, deps)
+        .then((html) => {
+          if (cancelado) return;
+          depsRef.current = deps;
+          setResuelto({ de: crudo, html });
+        })
+        .catch(() => {});
+    }, 300);
+    return () => {
+      cancelado = true;
+      clearTimeout(id);
+    };
+  }, [crudo, a.raiz, a.path, a.tipo, recarga]);
+  // Tiempo real: si cambia un css, imagen o script del html, se vuelve a incrustar
+  useEffect(() => {
+    const raiz = a.raiz;
+    if (!raiz) return;
+    const id = setInterval(async () => {
+      if (document.visibilityState !== "visible" || !depsRef.current.size) return;
+      if (await depsCambiaron(raiz, depsRef.current)) setRecarga((n) => n + 1);
+    }, 1500);
+    return () => clearInterval(id);
+  }, [a.raiz]);
+  const srcDocVista = resuelto?.de === crudo ? resuelto.html : crudo;
   const cargando =
     (a.tipo === "docx"
       ? docx === null
