@@ -1155,7 +1155,7 @@ export default function Home() {
       {carpetas && (carpetas.length > 0 || ruta) && (
         <section>
           <h2 className="mb-3 text-lg font-semibold">Carpetas</h2>
-          <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+          <ul className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
             {ruta && (
               <li
                 className={`${card} transition hover:bg-default${resaltado("..")}`}
@@ -1166,14 +1166,18 @@ export default function Home() {
               >
                 <button
                   onClick={() => ir(segmentos.slice(0, -1).join("/"))}
-                  className="flex w-full items-center gap-3 px-3 py-2.5 text-left"
+                  className="flex min-h-24 w-full items-center gap-4 p-4 text-left"
                   aria-label="Volver atrás"
                   title="Volver a la carpeta anterior"
                 >
-                  <ArrowLeft className="size-5 shrink-0 text-muted" />
-                  <span className="min-w-0 flex-1 truncate text-sm font-medium">
-                    Volver a{" "}
-                    {segmentos.slice(0, -1).at(-1) ?? raiz?.name ?? "Raíz"}
+                  <span className="grid size-12 shrink-0 place-items-center rounded-xl bg-default">
+                    <ArrowLeft className="size-6 text-muted" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs text-muted">Volver a</span>
+                    <span className="line-clamp-2 block break-words font-semibold">
+                      {segmentos.slice(0, -1).at(-1) ?? raiz?.name ?? "Raíz"}
+                    </span>
                   </span>
                 </button>
               </li>
@@ -1187,21 +1191,25 @@ export default function Home() {
               >
                 <button
                   onClick={() => ir(c.path)}
-                  className="flex w-full items-center gap-3 px-3 py-2.5 text-left"
+                  className="flex min-h-24 w-full items-center gap-4 p-4 pr-12 text-left"
                   aria-label={`Abrir carpeta ${c.nombre}`}
                   title={c.nombre}
                 >
-                  <FolderFill className="size-5 shrink-0 text-muted" />
-                  <span className="min-w-0 flex-1 truncate text-sm font-medium">
-                    {c.nombre}
+                  <span className="grid size-12 shrink-0 place-items-center rounded-xl bg-default">
+                    <FolderFill className="size-6 text-muted" />
                   </span>
-                  <span className="shrink-0 text-xs text-muted group-focus-within:hidden group-hover:hidden">
-                    {c.items}
+                  <span className="min-w-0 flex-1">
+                    <span className="line-clamp-2 block break-words font-semibold">
+                      {c.nombre}
+                    </span>
+                    <span className="mt-1 block text-xs text-muted">
+                      {c.items} {c.items === 1 ? "elemento" : "elementos"}
+                    </span>
                   </span>
                 </button>
                 <MenuAcciones
                   nombre={c.nombre}
-                  className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 transition focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
+                  className="absolute right-2 top-2 opacity-0 transition focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
                   onRenombrar={() =>
                     abrirDialogo({
                       k: "renombrar",
