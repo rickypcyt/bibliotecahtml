@@ -1144,7 +1144,7 @@ export default function Home() {
           </button>
           <span className="h-5 w-px shrink-0 bg-border" aria-hidden />
           <nav
-            className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto whitespace-nowrap text-sm"
+            className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto whitespace-nowrap text-sm [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             aria-label="Ruta"
           >
             <button
