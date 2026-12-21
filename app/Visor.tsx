@@ -33,7 +33,9 @@ export function Visor({
   etiquetaCerrar = "← Volver",
   hermanos,
   onAbrir,
+  salirRef,
 }: {
+  salirRef?: React.RefObject<((fn: () => void) => void) | null>;
   hermanos?: Archivo[];
   onAbrir?: (archivo: string) => void;
   onDividir?: () => void;
@@ -165,6 +167,17 @@ export function Visor({
 
   const salirA = (fn: () => void) => (sucio ? setSalida(() => fn) : fn());
   const cerrar = () => salirA(onCerrar);
+  // el panel lateral navega a través de esto para no perder cambios
+  useEffect(() => {
+    if (!salirRef) return;
+    salirRef.current = salirA;
+  });
+  useEffect(
+    () => () => {
+      if (salirRef) salirRef.current = null;
+    },
+    [salirRef],
+  );
 
   const crudo =
     texto === null

@@ -32,13 +32,10 @@ import {
 } from "./fs";
 import { guardarMiniatura, leerMiniatura } from "./cache";
 import { Visor } from "./Visor";
+import { Sidebar, type Dialogo } from "./Sidebar";
+import { LayoutSideContentLeft } from "@gravity-ui/icons";
 
 type Modo = "cargando" | "sin-soporte" | "elegir" | "reconectar" | "ok";
-
-type Dialogo =
-  | { k: "carpeta" }
-  | { k: "renombrar"; h: FileSystemHandle; actual: string }
-  | { k: "borrar"; nombre: string; texto: string };
 
 const card = "isolate overflow-hidden rounded-2xl border border-border bg-surface";
 
@@ -508,7 +505,17 @@ export default function Home() {
   const [valor, setValor] = useState("");
   const [recientes, setRecientes] = useState<Reciente[]>([]);
   // arrastrar y soltar
-  const arrastre = useRef<FileSystemHandle | null>(null);
+  const arrastre = useRef<{
+    h: FileSystemHandle;
+    padre: FileSystemDirectoryHandle;
+  } | null>(null);
+  // panel lateral
+  const [panel, setPanel] = useState(true);
+  const [anchoPanel, setAnchoPanel] = useState(280);
+  const [version, setVersion] = useState(0);
+  // si un visor tiene cambios sin guardar, pide confirmación antes de navegar
+  const salir1 = useRef<((fn: () => void) => void) | null>(null);
+  const salir2 = useRef<((fn: () => void) => void) | null>(null);
   const [sobre, setSobre] = useState<string | null>(null);
   const [externo, setExterno] = useState(false);
 
@@ -546,6 +553,7 @@ export default function Home() {
       setDir(d);
       setCarpetas(r.carpetas);
       setArchivos(r.archivos);
+      setVersion((v) => v + 1);
     } catch {
       history.replaceState(null, "", buildHash({})); // la carpeta ya no existe
       setLoc({ ruta: "", f: null, v: null });
@@ -612,8 +620,7 @@ export default function Home() {
     try {
       const destino = await getDest();
       if (interno) {
-        if (!dir) return;
-        await mover(dir, interno, destino);
+        await mover(interno.padre, interno.h, destino);
         toast.success("Movido");
       } else {
         const resueltos = await Promise.all(handles);
@@ -657,10 +664,15 @@ export default function Home() {
   });
 
   // Elemento que se puede arrastrar para moverlo a otra carpeta
-  const origenProps = (h: FileSystemHandle) => ({
+  const origenProps = (
+    h: FileSystemHandle,
+    padre: FileSystemDirectoryHandle | null = dir,
+  ) => ({
     draggable: true,
     onDragStart: (e: React.DragEvent) => {
-      arrastre.current = h;
+      e.stopPropagation();
+      if (!padre) return e.preventDefault();
+      arrastre.current = { h, padre };
       e.dataTransfer.effectAllowed = "move";
       e.dataTransfer.setData("application/x-biblioteca", h.name);
     },
@@ -803,6 +815,42 @@ export default function Home() {
     }
   }
 
+  // Preferencias del panel lateral
+  useEffect(() => {
+    try {
+      const v = localStorage.getItem("panel");
+      setPanel(v ? v === "1" : window.innerWidth >= 768);
+      const w = Number(localStorage.getItem("anchoPanel"));
+      if (w) setAnchoPanel(w);
+    } catch {}
+  }, []);
+  const mostrarPanel = (v: boolean) => {
+    setPanel(v);
+    try {
+      localStorage.setItem("panel", v ? "1" : "0");
+    } catch {}
+  };
+  const cambiarAncho = (w: number) => {
+    setAnchoPanel(w);
+    try {
+      localStorage.setItem("anchoPanel", String(w));
+    } catch {}
+  };
+  const navegar = (fn: () => void) => {
+    const s1 = salir1.current;
+    const s2 = salir2.current;
+    const conS2 = () => (s2 ? s2(fn) : fn());
+    if (s1) s1(conS2);
+    else conS2();
+  };
+  const abrirPath = (path: string) => {
+    const partes = path.split("/");
+    const f = partes.pop() ?? "";
+    navegar(() => {
+      window.location.hash = buildHash({ ruta: partes.join("/"), f });
+    });
+  };
+
   function abrirDialogo(d: Dialogo) {
     setValor(d.k === "renombrar" ? d.actual : "");
     setDlg(d);
@@ -813,18 +861,18 @@ export default function Home() {
     const d = dlg;
     const nombre = valor.trim();
     setDlg(null);
-    if (!d || !dir || !nombre) return;
+    if (!d || !nombre) return;
     if (d.k === "carpeta")
-      ejecutar(() => crearCarpeta(dir, nombre), "Carpeta creada");
+      ejecutar(() => crearCarpeta(d.padre, nombre), "Carpeta creada");
     else if (d.k === "renombrar" && nombre !== d.actual)
-      ejecutar(() => renombrar(dir, d.h, nombre), "Renombrado");
+      ejecutar(() => renombrar(d.padre, d.h, nombre), "Renombrado");
   }
 
   function confirmarBorrado() {
     const d = dlg;
     setDlg(null);
-    if (d?.k === "borrar" && dir)
-      ejecutar(() => borrar(dir, d.nombre), "Eliminado");
+    if (d?.k === "borrar")
+      ejecutar(() => borrar(d.padre, d.nombre), "Eliminado");
   }
 
   const botonTema = (
@@ -948,12 +996,48 @@ export default function Home() {
     );
   }
 
+  /* ---------- Panel lateral + contenido ---------- */
+  const conPanel = (contenido: React.ReactNode) => (
+    <div className="flex h-screen overflow-hidden">
+      {dialogos}
+      {raiz && panel ? (
+        <Sidebar
+          raiz={raiz}
+          ruta={ruta}
+          activo={abierta?.path ?? null}
+          version={version}
+          ancho={anchoPanel}
+          onAncho={cambiarAncho}
+          onOcultar={() => mostrarPanel(false)}
+          onIrCarpeta={(p) => navegar(() => ir(p))}
+          onAbrir={abrirPath}
+          onAccion={abrirDialogo}
+          destinoProps={destinoProps}
+          origenProps={origenProps}
+          resaltado={resaltado}
+        />
+      ) : (
+        <div className="flex shrink-0 flex-col items-center border-r border-border bg-surface px-1 py-2">
+          <button
+            onClick={() => mostrarPanel(true)}
+            aria-label="Mostrar panel de archivos"
+            title="Mostrar panel de archivos"
+            className="grid size-7 place-items-center rounded-md text-muted hover:bg-default hover:text-foreground"
+          >
+            <LayoutSideContentLeft className="size-4" />
+          </button>
+        </div>
+      )}
+      <div className="relative min-w-0 flex-1 overflow-auto">{contenido}</div>
+    </div>
+  );
+
   /* ---------- Visor / editor ---------- */
   if (loc.f && !carpetas) {
-    return (
-      <main className="flex min-h-screen items-center justify-center text-muted">
+    return conPanel(
+      <main className="flex h-full items-center justify-center text-muted">
         Abriendo…
-      </main>
+      </main>,
     );
   }
   if (abierta) {
@@ -971,10 +1055,11 @@ export default function Home() {
           window.location.hash = buildHash({ ...loc, f, v: null });
         }}
         onDividir={loc.s == null ? () => setSegundo("") : undefined}
+        salirRef={salir1}
       />
     );
-    if (loc.s == null) return panel1;
-    return (
+    if (loc.s == null) return conPanel(panel1);
+    return conPanel(
       <div className="grid h-screen grid-cols-1 lg:grid-cols-2">
         <div className="min-w-0 border-r border-border">{panel1}</div>
         <div className="min-w-0">
@@ -986,6 +1071,7 @@ export default function Home() {
               botonTema={botonTema}
               onCerrar={() => setSegundo(null)}
               etiquetaCerrar="✕ Cerrar panel"
+              salirRef={salir2}
             />
           ) : (
             <div className="flex h-screen flex-col gap-3 p-3">
@@ -1019,7 +1105,7 @@ export default function Home() {
             </div>
           )}
         </div>
-      </div>
+      </div>,
     );
   }
 
@@ -1027,9 +1113,9 @@ export default function Home() {
   const segmentos = ruta.split("/").filter(Boolean);
   const vacio = carpetas && carpetas.length === 0 && archivos.length === 0;
 
-  return (
+  return conPanel(
     <div
-      className="min-h-screen"
+      className="min-h-full"
       onDragOver={(e) => {
         if (arrastre.current || !hayArrastre(e)) return;
         e.preventDefault();
@@ -1041,7 +1127,6 @@ export default function Home() {
       }}
       onDrop={(e) => dir && soltar(e, async () => dir)}
     >
-      {dialogos}
 
       {externo && (
         <div className="pointer-events-none fixed inset-3 z-50 flex items-center justify-center rounded-3xl border-4 border-dashed border-foreground bg-background/80 text-xl font-semibold backdrop-blur-sm">
@@ -1089,7 +1174,7 @@ export default function Home() {
             <Button
               size="sm"
               variant="secondary"
-              onPress={() => abrirDialogo({ k: "carpeta" })}
+              onPress={() => dir && abrirDialogo({ k: "carpeta", padre: dir })}
             >
               <Plus /> Nueva carpeta
             </Button>
@@ -1211,15 +1296,19 @@ export default function Home() {
                   nombre={c.nombre}
                   className="absolute right-2 top-2 opacity-0 transition focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
                   onRenombrar={() =>
+                    dir &&
                     abrirDialogo({
                       k: "renombrar",
+                      padre: dir,
                       h: c.handle,
                       actual: c.nombre,
                     })
                   }
                   onBorrar={() =>
+                    dir &&
                     abrirDialogo({
                       k: "borrar",
+                      padre: dir,
                       nombre: c.nombre,
                       texto: `La carpeta "${c.nombre}" y todo su contenido se eliminarán de tu disco.`,
                     })
@@ -1264,15 +1353,19 @@ export default function Home() {
                   <MenuAcciones
                     nombre={a.titulo}
                     onRenombrar={() =>
+                      dir &&
                       abrirDialogo({
                         k: "renombrar",
+                        padre: dir,
                         h: a.handle,
                         actual: a.nombre,
                       })
                     }
                     onBorrar={() =>
+                      dir &&
                       abrirDialogo({
                         k: "borrar",
+                        padre: dir,
                         nombre: a.archivo,
                         texto: `"${a.archivo}" se eliminará de tu disco.`,
                       })
@@ -1285,6 +1378,6 @@ export default function Home() {
         </section>
       )}
     </main>
-    </div>
+    </div>,
   );
 }

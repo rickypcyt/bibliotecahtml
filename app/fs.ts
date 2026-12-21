@@ -459,6 +459,59 @@ export async function listar(
   return { carpetas, archivos };
 }
 
+export type Nodo = {
+  nombre: string; // nombre real (con extensión)
+  path: string;
+  dir: boolean;
+  tipo?: Tipo;
+  handle: FileSystemHandle;
+};
+
+const comparar = (a: string, b: string) =>
+  a.localeCompare(b, "es", { sensitivity: "base", numeric: true });
+
+/** Listado ligero (solo nombres, sin leer archivos) para el árbol lateral. */
+export async function listarNombres(
+  dir: FileSystemDirectoryHandle,
+  base: string,
+): Promise<Nodo[]> {
+  const out: Nodo[] = [];
+  for await (const h of hijos(dir)) {
+    if (!visible(h)) continue;
+    out.push({
+      nombre: h.name,
+      path: base ? `${base}/${h.name}` : h.name,
+      dir: h.kind === "directory",
+      tipo: h.kind === "file" ? tipoDe(h.name) : undefined,
+      handle: h,
+    });
+  }
+  return out.sort((a, b) =>
+    a.dir !== b.dir ? (a.dir ? -1 : 1) : comparar(a.nombre, b.nombre),
+  );
+}
+
+/** Busca por nombre en toda la carpeta (recursivo, con límite de resultados). */
+export async function buscarNombres(
+  raiz: FileSystemDirectoryHandle,
+  texto: string,
+  max = 200,
+  cancelado: () => boolean = () => false,
+): Promise<(Nodo & { padre: FileSystemDirectoryHandle })[]> {
+  const q = texto.toLowerCase();
+  const out: (Nodo & { padre: FileSystemDirectoryHandle })[] = [];
+  const pila: [FileSystemDirectoryHandle, string][] = [[raiz, ""]];
+  while (pila.length && out.length < max && !cancelado()) {
+    const [d, base] = pila.shift()!;
+    for (const n of await listarNombres(d, base)) {
+      if (n.nombre.toLowerCase().includes(q)) out.push({ ...n, padre: d });
+      if (n.dir) pila.push([n.handle as FileSystemDirectoryHandle, n.path]);
+      if (out.length >= max) break;
+    }
+  }
+  return out;
+}
+
 export async function leerTexto(h: FileSystemFileHandle): Promise<string> {
   return (await h.getFile()).text();
 }
